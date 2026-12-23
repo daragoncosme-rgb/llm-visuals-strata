@@ -1,9 +1,6 @@
-# Builds the six release binaries — macOS, Windows and Linux, each on x86-64
-# and ARM64 — and attaches them to a GitHub release.
-#
-# Every target is built on a runner of its own architecture except
-# x86_64-apple-darwin, which cross-compiles from the ARM64 macOS runner: Apple
-# ships both architectures in one SDK, and Intel runners are on their way out.
+# Builds the four release binaries — Windows and Linux, each on x86-64 and
+# ARM64, each on a runner of its own architecture — and attaches them to a
+# GitHub release.
 #
 # Push a tag to publish:  git tag v0.1.0 && git push origin v0.1.0
 # Or run it by hand from the Actions tab to get the archives as artifacts.
@@ -32,22 +29,12 @@ jobs:
           - name: linux-arm64
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          - name: macos-arm64
-            os: macos-15
-            target: aarch64-apple-darwin
-          - name: macos-x86_64
-            os: macos-15
-            target: x86_64-apple-darwin
           - name: windows-x86_64
             os: windows-2022
             target: x86_64-pc-windows-msvc
           - name: windows-arm64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
-
-    env:
-      # Oldest macOS the binaries are expected to run on.
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
 
     steps:
       - uses: actions/checkout@v4
@@ -62,10 +49,7 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      # Only where the binary can actually run: the ARM64 runners are native,
-      # so the single exception is the Intel macOS build.
       - name: Test
-        if: matrix.name != 'macos-x86_64'
         run: cargo test --release --locked --target ${{ matrix.target }}
 
       # A tag names the version; a manual run falls back to Cargo.toml so the
@@ -84,7 +68,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          tar -C "target/${{ matrix.target }}/release" -czf "dist/$STEM.tar.gz" llm-visuals
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/$STEM.tar.gz" llm-visuals -C "$PWD" LICENSE
           # Linux has sha256sum, macOS has shasum.
           (cd dist && { sha256sum "$STEM.tar.gz" || shasum -a 256 "$STEM.tar.gz"; } > "$STEM.tar.gz.sha256")
 
@@ -95,7 +79,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path "target/${{ matrix.target }}/release/llm-visuals.exe" -DestinationPath "dist/$env:STEM.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/llm-visuals.exe", LICENSE -DestinationPath "dist/$env:STEM.zip"
           $hash = (Get-FileHash "dist/$env:STEM.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $env:STEM.zip" | Out-File -Encoding ascii "dist/$env:STEM.zip.sha256"
 

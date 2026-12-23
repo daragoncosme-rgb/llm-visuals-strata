@@ -76,7 +76,7 @@ and a locally listening
 `llama-server` for throughput panels. Nothing at all is needed for demo mode.
 
 On Windows 11, see [Windows](#windows) for setup; on a Mac, see
-[macOS](#macos). Prebuilt binaries for all three, on x86-64 and ARM64, are
+[macOS](#macos). Prebuilt Windows and Linux binaries, on x86-64 and ARM64, are
 attached to each [release](https://github.com/daragoncosme-rgb/llm-visuals-strata/releases) —
 see [Building and cross-compiling](#building-and-cross-compiling) to make your
 own.
@@ -197,7 +197,7 @@ console, pass `--color truecolor` if colours look flat.
 ## macOS
 
 macOS support is new and has only been run on Apple silicon. Both Apple
-silicon and Intel are built and released; please report results in an issue.
+silicon and Intel can be built from source; please report results in an issue.
 
 Requirements are the same as elsewhere; on Apple silicon the GPU panels read
 from `macmon` (brew install macmon, or `cargo install macmon`) — or from the
@@ -255,17 +255,15 @@ experts — works as it does on Linux.
 simplest route, and needs only a Rust toolchain and a C compiler (the SQLite
 used by `--log-db` is bundled as C source and built from scratch).
 
-Six targets are built and released:
+Four targets are built and released:
 
 | | x86-64 | ARM64 |
 |---|---|---|
 | **Linux** | `x86_64-unknown-linux-gnu` | `aarch64-unknown-linux-gnu` |
-| **macOS** | `x86_64-apple-darwin` | `aarch64-apple-darwin` |
 | **Windows** | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` |
 
-`.github/workflows/release.yml` builds all six on GitHub Actions — each on a
-runner of its own architecture, except the Intel Mac binary which
-cross-compiles from the ARM64 macOS runner — and attaches them to the release
+`.github/workflows/release.yml` builds all four on GitHub Actions, each on a
+runner of its own architecture, and attaches them to the release
 for a pushed `v*` tag. `.github/workflows/ci.yml` compiles and tests on all
 three operating systems on every pull request, and additionally cross-compiles
 the ARM and Windows targets that no runner there covers.
@@ -299,7 +297,7 @@ Two things to know about the result:
   not redistributable: `sysinfo` links against the `CoreFoundation` and
   `IOKit` frameworks, which zig does not carry. The script skips those two
   targets unless `SDKROOT` points at a `MacOSX.sdk` you already have. Build
-  them on a Mac, or let the release workflow do it.
+  them on a Mac.
 
 Linux binaries are linked against glibc 2.28 by default so they run on
 distributions older than the build host; set `GLIBC=` to link against the
