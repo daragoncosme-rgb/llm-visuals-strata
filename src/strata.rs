@@ -95,6 +95,10 @@ pub struct StrataMetrics {
     /// Engine-timed prefill mean, not a rate inferred from polled progress.
     pub prefill_tok_s_mean: Option<f32>,
     pub generated: usize,
+    /// Prompt tokens of the running request that the prefix cache already
+    /// held (`live.reused`, newer servers). `None` when the server does not
+    /// say, or when it batches: the figure is then not the shown request's.
+    pub reused: Option<usize>,
     /// Finished requests since the server started.
     pub requests_done: u64,
     pub last: Option<StrataRequest>,
@@ -344,7 +348,11 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
                 .collect::<Vec<_>>()
                 .join("+")
         })
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| drafter_name(engine));
+    let parallel = usize_at(live, "parallel")
+        .or_else(|| usize_at(live.get("slots")?, "total"))
+        .unwrap_or(0);
     Some(StrataMetrics {
         model: engine
             .get("model")
@@ -358,9 +366,7 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
         // Basalt dropped `parallel` for continuous batching and reports its
         // batch as `live.slots {total, active}`; the flat keys stay first so
         // Strata and Maya documents parse exactly as before.
-        parallel: usize_at(live, "parallel")
-            .or_else(|| usize_at(live.get("slots")?, "total"))
-            .unwrap_or(0),
+        parallel,
         running: usize_at(live, "running")
             .or_else(|| usize_at(live.get("slots")?, "active"))
             .unwrap_or(0),
@@ -371,6 +377,7 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
             .map(|rate| rate as f32)
             .filter(|rate| rate.is_finite() && *rate >= 0.0),
         generated: usize_at(live, "generated").unwrap_or(0),
+        reused: usize_at(live, "reused").filter(|_| parallel <= 1),
         requests_done: total("requests").unwrap_or(0),
         last,
         mtp_max: usize_at(engine, "mtp_max").unwrap_or(0),
@@ -408,6 +415,21 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
         },
         basalt_requests,
     })
+}
+
+/// The drafter Strata's engine names in its facts (`drafting` or `drafter`:
+/// `dflash2`, `dspark`, `mtp`), for builds that send no `speculation` list.
+fn drafter_name(engine: &Value) -> Option<String> {
+    ["drafting", "drafter"]
+        .iter()
+        .filter_map(|k| engine.get(*k)?.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .find(|s| {
+            !matches!(
+                s.as_str(),
+                "" | "0" | "off" | "none" | "no" | "false" | "auto"
+            )
+        })
 }
 
 /// Basalt's `experts_map`: where each (layer, expert) cell's lookups were
@@ -586,6 +608,9 @@ pub fn live_stats(m: &StrataMetrics) -> LiveStats {
                 "mtp".into()
             } else if m.spec_max > 0 {
                 "dspark".into()
+            } else if m.spec.as_ref().is_some_and(|s| s.draft_tokens > 0) {
+                // A drafter the engine's facts do not name (DFlash2).
+                "draft".into()
             } else {
                 "none".into()
             }
@@ -615,8 +640,17 @@ pub fn live_stats(m: &StrataMetrics) -> LiveStats {
             m.prompt_tokens
         };
         s.decoded = m.generated;
-        // The reused prefix is reported only when the request ends.
-        s.cache_unknown = true;
+        match m.reused {
+            // Same split as llama.cpp's `/slots`: cached tokens on one side,
+            // tokens actually read on the other. While the prompt is read a
+            // zero may only mean the engine has not looked in its cache yet.
+            Some(reused) if reused > 0 || m.state == "generating" => {
+                s.cache_tokens = reused.min(m.prompt_tokens);
+                s.prompt_processed = s.prompt_processed.saturating_sub(s.cache_tokens);
+            }
+            // Older servers report the reused prefix only at the end.
+            _ => s.cache_unknown = true,
+        }
     } else if let Some(r) = &m.last {
         // Idle: the request that just closed, as the server measured it.
         let close = r.closing();
@@ -731,7 +765,9 @@ pub fn is_family(engine: &str) -> bool {
 
 /// The base name of argv[0], lower-cased, without `.exe`.
 fn argv0_base(process_name: &str, cmdline: &str) -> String {
-    let argv0 = cmdline.split_whitespace().next().unwrap_or(process_name);
+    let argv0 = windows_argv0(cmdline)
+        .or_else(|| cmdline.split_whitespace().next())
+        .unwrap_or(process_name);
     // Either separator, so a Windows path reads the same wherever it is parsed.
     let base = argv0
         .rsplit(['/', '\\'])
@@ -741,6 +777,28 @@ fn argv0_base(process_name: &str, cmdline: &str) -> String {
     base.strip_suffix(".exe")
         .map(str::to_string)
         .unwrap_or(base)
+}
+
+/// The program path of a Windows command line whose folders contain spaces
+/// (`C:\Program Files\Strata\strata.exe --serve`): everything up to the first
+/// `.exe`. `None` for any other command line.
+fn windows_argv0(cmdline: &str) -> Option<&str> {
+    let b = cmdline.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    if !drive && !cmdline.starts_with("\\\\") {
+        return None;
+    }
+    let lower = cmdline.to_ascii_lowercase();
+    let end = lower
+        .match_indices(".exe")
+        .map(|(i, m)| i + m.len())
+        .find(|&e| lower[e..].chars().next().is_none_or(char::is_whitespace))?;
+    Some(&cmdline[..end])
+}
+
+/// The last component of a path written with either separator.
+fn base_name(token: &str) -> &str {
+    token.rsplit(['/', '\\']).next().unwrap_or(token)
 }
 
 /// `serve/server.py --engine strata` (or Maya's `--engine maya`): the
@@ -769,9 +827,23 @@ pub fn server_engine(cmdline: &str) -> Option<&'static str> {
     {
         return Some("basalt");
     }
+    // `strata serve` runs the same server inside the terminal's own process,
+    // with `--engine strata` as the default.
+    if let Some(at) = toks
+        .iter()
+        .position(|t| base_name(t) == "strata.py" || *t == "strata_cli")
+    {
+        let command = toks[at + 1..].iter().find(|t| !t.starts_with('-'));
+        let mock = toks.windows(2).any(|w| w == ["--engine", "mock"])
+            || toks.contains(&"--engine=mock")
+            || toks.contains(&"--plan");
+        return (command == Some(&"serve") && !mock).then_some("strata");
+    }
+    // Strata's app and Control start the module (`python -m serve.server`),
+    // setup and START-HERE.bat the script.
     if !toks
         .iter()
-        .any(|t| Path::new(t).file_name().is_some_and(|f| f == "server.py"))
+        .any(|t| *t == "serve.server" || base_name(t) == "server.py")
     {
         return None;
     }
@@ -903,6 +975,8 @@ pub struct StrataConfig {
     pub pack: Option<PathBuf>,
     /// Maya's `gpu` list: the cards the engine was given.
     pub gpus: Vec<u32>,
+    /// `port`, which `strata serve` binds when the command names none.
+    pub port: Option<u16>,
 }
 
 pub fn parse_config(body: &str) -> Option<StrataConfig> {
@@ -923,6 +997,15 @@ pub fn parse_config(body: &str) -> Option<StrataConfig> {
         Some(Value::String(s)) => first(s),
         Some(Value::Array(list)) => list.first().and_then(|k| k.as_str()).and_then(first),
         _ => None,
+    };
+    // Paths in the arguments are relative to the engine's own folder.
+    let cwd = v.get("cwd").and_then(|c| c.as_str()).map(PathBuf::from);
+    let anchored = |p: String| {
+        let p = PathBuf::from(p);
+        match &cwd {
+            Some(dir) if p.is_relative() => dir.join(p),
+            _ => p,
+        }
     };
     let flag = |name: &str| {
         args.iter()
@@ -950,16 +1033,17 @@ pub fn parse_config(body: &str) -> Option<StrataConfig> {
             .get("model_name")
             .and_then(|m| m.as_str())
             .map(str::to_string),
-        gguf: flag("--native").map(PathBuf::from),
+        gguf: flag("--native").or_else(|| flag("--model")).map(anchored),
+        port: usize_at(&v, "port")
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0),
         max_context: flag("--max-context").and_then(|s| s.parse().ok()),
         api_key,
         maya: v
             .get("exe")
             .and_then(|e| e.as_str())
             .is_some_and(|e| argv0_base("", e).starts_with("maya")),
-        pack: flag("--glm-pack")
-            .or_else(|| flag("--pack"))
-            .map(PathBuf::from),
+        pack: flag("--glm-pack").or_else(|| flag("--pack")).map(anchored),
         // A list of cards, or Strata's single index (`"gpu": 1`).
         gpus: match v.get("gpu") {
             Some(Value::Array(a)) => a
@@ -1029,9 +1113,30 @@ fn ds4_gguf(pack: &Path) -> Option<PathBuf> {
     Some(dir.join(name))
 }
 
+/// A path-valued flag whose value may contain spaces. Command lines arrive
+/// with their arguments joined by single spaces, so the value runs to the
+/// next option (`--config C:\Users\Jane Doe\strata.json --port 8080`).
+fn path_flag(cmdline: &str, flag: &str) -> Option<String> {
+    let first = crate::sglang::cmdline_flag(cmdline, flag)?;
+    let at = cmdline
+        .find(&format!("{flag} {first}"))
+        .or_else(|| cmdline.find(&format!("{flag}={first}")))?;
+    let value = &cmdline[at + flag.len() + 1..];
+    let end = value.find(" --").unwrap_or(value.len());
+    Some(value[..end].trim().to_string())
+}
+
+/// Whether the command line itself says which port the server binds.
+pub fn names_port(cmdline: &str) -> bool {
+    cmdline
+        .split_whitespace()
+        .any(|t| t == "--port" || t.starts_with("--port="))
+}
+
 /// The `--config` path on a server command line, resolved against `cwd`.
 pub fn config_path(cmdline: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-    let p = PathBuf::from(crate::sglang::cmdline_flag(cmdline, "--config")?);
+    let p =
+        PathBuf::from(path_flag(cmdline, "--config").or_else(|| path_flag(cmdline, "--profile"))?);
     Some(match cwd {
         Some(dir) if p.is_relative() => dir.join(p),
         _ => p,
@@ -1455,6 +1560,98 @@ mod tests {
         ));
         let json = std::fs::read_to_string("fixtures/strata-metrics.json").unwrap();
         assert!(!is_prometheus_text(&json));
+    }
+
+    #[test]
+    fn every_way_strata_starts_its_server_is_recognised() {
+        for cmd in [
+            // Strata's app and Control.
+            r"C:\Strata\terminal\python\python.exe -m serve.server --engine strata --config C:\s\a.json --port 8081",
+            // setup.py and START-HERE.bat.
+            r"C:\Users\Jane Doe\Strata\terminal\.venv\Scripts\python.exe C:\Users\Jane Doe\Strata\terminal\serve\server.py --engine strata --config a.json",
+            "python3 -m serve.server --engine=strata --config a.json",
+            // The terminal's own command.
+            r"python.exe C:\Strata\terminal\strata.py serve --profile a.json --port 8082",
+            "python3 -m strata_cli serve --config a.json",
+        ] {
+            assert_eq!(server_engine(cmd), Some("strata"), "{cmd}");
+        }
+        for cmd in [
+            // Control's supervisor, the monitor, a dry run and the mock.
+            "python.exe -m strata_control.runtime --host main",
+            "python.exe strata.py monitor --url http://127.0.0.1:8080",
+            "python.exe strata.py serve --profile a.json --plan",
+            "python.exe strata.py serve --profile a.json --engine mock",
+            "python.exe -m serve.server --engine mock",
+            "python3 -m http.server 8080",
+        ] {
+            assert_eq!(server_engine(cmd), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn windows_paths_with_spaces() {
+        let engine = r"C:\Users\Jane Doe\Strata\engine\strata.exe --serve --native D:\m\a.gguf";
+        assert!(is_engine("strata.exe", engine));
+        assert_eq!(native_engine_name("strata.exe", engine), Some("strata"));
+        let cmd = r"python.exe -m serve.server --engine strata --config C:\Users\Jane Doe\my model.json --port 8081";
+        assert_eq!(
+            config_path(cmd, None),
+            Some(PathBuf::from(r"C:\Users\Jane Doe\my model.json"))
+        );
+        assert!(names_port(cmd));
+    }
+
+    #[test]
+    fn config_paths_are_anchored_to_the_engine_folder() {
+        let c = parse_config(
+            r#"{"cwd":"/opt/strata","port":8090,"args":["--native","models/a.gguf"]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.gguf, Some(PathBuf::from("/opt/strata/models/a.gguf")));
+        assert_eq!(c.port, Some(8090));
+    }
+
+    #[test]
+    fn the_running_request_shows_its_cache_as_llamacpp_does() {
+        let doc = |live: &str| {
+            live_stats(
+                &parse_metrics(&format!(
+                    r#"{{"engine":{{"max_context":8192}},"live":{live}}}"#
+                ))
+                .unwrap(),
+            )
+        };
+        let s = doc(r#"{"state":"generating","prompt_tokens":1000,"generated":5,"reused":800}"#);
+        assert!(!s.cache_unknown);
+        assert_eq!((s.cache_tokens, s.prompt_processed), (800, 200));
+        // Still reading, and the engine has not looked in its cache yet.
+        let s = doc(r#"{"state":"reading","prompt_tokens":1000,"prompt_read":0,"reused":0}"#);
+        assert!(s.cache_unknown);
+        // Batched requests: the figure may be another request's.
+        let s = doc(
+            r#"{"state":"generating","prompt_tokens":1000,"reused":800,"parallel":4,"running":2}"#,
+        );
+        assert!(s.cache_unknown);
+    }
+
+    #[test]
+    fn a_drafter_without_a_speculation_list_is_named() {
+        let types = |engine: &str, totals: &str| {
+            live_stats(
+                &parse_metrics(&format!(
+                    r#"{{"engine":{engine},"live":{{"state":"idle"}},"totals":{totals}}}"#
+                ))
+                .unwrap(),
+            )
+            .spec_types
+        };
+        assert_eq!(types(r#"{"drafting":"dflash2"}"#, "{}"), "dflash2");
+        assert_eq!(types(r#"{"drafting":"off"}"#, "{}"), "none");
+        assert_eq!(
+            types("{}", r#"{"drafts_offered":9,"drafts_accepted":4}"#),
+            "draft"
+        );
     }
 
     #[test]

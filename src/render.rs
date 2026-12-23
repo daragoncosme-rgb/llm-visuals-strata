@@ -964,13 +964,24 @@ impl Renderer {
                         st(pal::WHITE).add_modifier(Modifier::BOLD),
                     )],
                 ));
+                // The detected engine outlasts everything but the name: it
+                // says whose numbers these are.
                 segs.push((
-                    8,
+                    u8::MAX - 1,
                     vec![
-                        Span::styled(m.engine_label().to_string(), st(pal::TEXT)),
-                        Span::styled(format!(" pid {}", m.pid), st(pal::TEXT_DIM)),
+                        Span::styled("engine ", st(pal::TEXT_DIM)),
+                        Span::styled(
+                            m.engine_label().to_string(),
+                            st(engine_rgb(m)).add_modifier(Modifier::BOLD),
+                        ),
                     ],
                 ));
+                if m.pid != 0 {
+                    segs.push((
+                        8,
+                        vec![Span::styled(format!("pid {}", m.pid), st(pal::TEXT_DIM))],
+                    ));
+                }
                 if let Some(o) = &d.live.ollama {
                     segs.extend(ollama_segments(o, d.perf.phase != Phase::Idle));
                 }
@@ -4553,6 +4564,13 @@ impl Renderer {
         if show_vram {
             spare -= 9;
         }
+        // Two engines often serve the same file, so the name alone does not
+        // say which row is which.
+        const ENGINE_W: usize = 11;
+        let show_engine = spare >= ENGINE_W + 14;
+        if show_engine {
+            spare -= ENGINE_W;
+        }
         let show_ctx = spare >= 14;
         if show_ctx {
             spare -= 14;
@@ -4579,6 +4597,16 @@ impl Renderer {
                 name_style,
             ),
         ];
+        if show_engine {
+            spans.push(Span::styled(
+                format!(
+                    "{:<w$} ",
+                    truncate(m.detected.engine_label(), ENGINE_W - 1),
+                    w = ENGINE_W - 1
+                ),
+                Style::default().fg(pal::c(engine_rgb(m.detected))),
+            ));
+        }
 
         // Phase: a lit dot while the server is working, so a busy model reads
         // at a glance even in a list of six.
@@ -5659,6 +5687,16 @@ fn with_right<'a>(block: Block<'a>, title: &str, right: Line<'a>, area: Rect) ->
         (block.title(right), true)
     } else {
         (block, false)
+    }
+}
+
+/// The color the detected engine's name is written in: Strata's own, so a
+/// glance tells it from llama.cpp.
+fn engine_rgb(m: &DetectedModel) -> (u8, u8, u8) {
+    if crate::strata::is_family(&m.engine) {
+        pal::TEAL
+    } else {
+        pal::GREEN
     }
 }
 

@@ -1,4 +1,25 @@
-# llm-visuals
+# llm-visuals-strata
+
+A fork of [llm-visuals](https://github.com/DingoOz/llm-visuals) by DingoOz that
+puts [Strata](https://github.com/Niko1221/Strata) first. The panels are the same;
+what differs:
+
+- **Strata is found however it was started**: the desktop app and Control
+  (`python -m serve.server`), `START-HERE.bat` (`serve/server.py`) and
+  `strata serve`. If its process cannot be read, it is found by asking
+  `/health` on ports 8080-8099 and a few other usual ones.
+- **Strata leads when llama.cpp is also running.** llama.cpp stays in the
+  `MODELS` list; `Tab` or `1`-`9` switches.
+- **It follows Strata by itself**: a Strata that starts later takes over within
+  a few seconds, and llama.cpp comes back when it stops. No `r` needed.
+- **The detected engine is named** in the header (`engine strata`,
+  `engine llama.cpp`) and on each row of the `MODELS` list.
+- **Cache hit is live during a Strata request**, as with llama.cpp, on servers
+  that report `live.reused`.
+- **Windows**: folders with spaces, and the double `python.exe` of a virtual
+  environment, are handled.
+
+---
 
 **A live terminal dashboard for the LLM running on your machine.**
 
@@ -52,13 +73,13 @@ and a locally listening
 
 On Windows 11, see [Windows](#windows) for setup; on a Mac, see
 [macOS](#macos). Prebuilt binaries for all three, on x86-64 and ARM64, are
-attached to each [release](https://github.com/DingoOz/llm-visuals/releases) —
+attached to each [release](https://github.com/daragoncosme-rgb/llm-visuals-strata/releases) —
 see [Building and cross-compiling](#building-and-cross-compiling) to make your
 own.
 
 ```sh
-git clone https://github.com/DingoOz/llm-visuals
-cd llm-visuals
+git clone https://github.com/daragoncosme-rgb/llm-visuals-strata
+cd llm-visuals-strata
 cargo run --release -- --demo      # synthetic server + two synthetic GPUs
 cargo run --release                # attach to the LLM server that is running
 ```
@@ -79,8 +100,8 @@ GGUF header for the architecture. Press `r` to rescan at any time.
 
 ## Windows
 
-Windows 11 support is new and has only been type-checked for Windows, not
-run on it yet. The checklist below lists what to test; please report results
+The Windows build of this fork has been run under Wine against a real Strata
+server with a stub engine, not yet on Windows 11 itself or with a GPU. The checklist below lists what to test; please report results
 in an issue.
 
 ### What to install
@@ -104,8 +125,8 @@ in an issue.
 Then, in PowerShell:
 
 ```powershell
-git clone https://github.com/DingoOz/llm-visuals
-cd llm-visuals
+git clone https://github.com/daragoncosme-rgb/llm-visuals-strata
+cd llm-visuals-strata
 cargo run --release -- --demo
 cargo run --release
 ```
@@ -908,7 +929,7 @@ while the key row shortens its own labels. Truecolor is auto-detected with a
 | tok/J | decode tok/s ÷ summed GPU power draw |
 | GPU energy, Wh/1k tok, cost | summed GPU board power (the same reading as tok/J) integrated over time by the trapezoid rule between GPU polls; an interval longer than 5 s between readings is not integrated. Wh/1k tok: energy drawn while the focused model was the only model working (prefill or decode), ÷ the tokens it generated over the same intervals. Cost: Wh × `--energy-price` per kWh |
 | temperature limits (alerts) | NVML `nvmlDeviceGetTemperatureThreshold`: the lower of `SLOWDOWN` and `GPU_MAX` for the die, `MEM_MAX` for the memory. Not available from `nvidia-smi --query-gpu`, AMD, Intel or Apple, where the alert falls back to its default |
-| cache hit | llama.cpp: `n_prompt_tokens_cache / n_prompt_tokens`. vLLM: the window's `prefix_cache_hits_total / prefix_cache_queries_total` delta — exact even when several requests share the poll window, since both counters move in the same scheduler step; a request row whose window held more than one request shows its own cached count as `—` instead of a blend. SGLang without `--enable-metrics` is unknown (shown as "—"). Strata: the finished request's `reused`, unknown ("—") while it runs. Splash: the change in `cache.reused_tokens` over the poll window in which the request started alone, else unknown ("—") |
+| cache hit | llama.cpp: `n_prompt_tokens_cache / n_prompt_tokens`. vLLM: the window's `prefix_cache_hits_total / prefix_cache_queries_total` delta — exact even when several requests share the poll window, since both counters move in the same scheduler step; a request row whose window held more than one request shows its own cached count as `—` instead of a blend. SGLang without `--enable-metrics` is unknown (shown as "—"). Strata: `live.reused` while it runs (unknown, "—", on older servers and with batched requests), then the finished request's `reused`. Splash: the change in `cache.reused_tokens` over the poll window in which the request started alone, else unknown ("—") |
 | expert tiers (Maya) | `tiers.now` from JSON `GET /metrics`: `vram_hit` (share of routed experts resident in VRAM), `ram_fetch`, `disk`, `promo`, `cpu` (experts per token), and `vram_used` / `vram_slots`, `ram_used` / `ram_slots`; the sparkline is `tiers.history`'s `vram_hit` |
 | request log | one record per `id_task`; averages from accumulated deltas |
 | util, VRAM, power, °C, clocks, fan, PCIe link | NVIDIA in-process NVML (`nvidia-smi --query-gpu=…` fallback), Intel `xpu-smi --query-gpu=…`, or Linux amdgpu sysfs and hwmon, every poll. NVIDIA additionally reports the memory temperature — NVML field value 82 on the in-process path, `temperature.memory` on the CLI one — shown as `mem 71°` beside the die temperature on cards whose driver reports the sensor (HBM parts such as the CMP 170HX it was verified on); it reads blank elsewhere. The clocks-event reasons badge is NVML `nvmlDeviceGetCurrentClocksEventReasons` (`…ClocksThrottleReasons` on drivers that predate the rename) in process, and `clocks_event_reasons.active` (else `clocks_throttle_reasons.active`) on the CLI, a bitmask decoded per `nvml.h`. On Intel, fan speed is the `xe` driver's hwmon tachometer (RPM); utilization that samples ~0 while clocks are boosted is reconstructed from the clock ratio and marked `~`; PCIe link and an unsupported temperature read blank. Unified-memory parts (NVIDIA GB10 / DGX Spark) report no device memory, fan or memory-busy counter at all: NVML stays the backend for the fields that *do* answer, and the memory bar relabels itself (see `VRAM weights vs KV` and Troubleshooting). AMD APUs (BC-250 / Cyan Skillfish, Strix Halo) are unified too but *measured*: the driver reports a 512 MiB VRAM carve-out plus a GTT heap spanning the shared RAM pool, and the backend shows the sum of both heaps as the `UNIFIED` pool — the same figures nvtop prints for an integrated GPU |
@@ -1027,7 +1048,9 @@ MTP.
 ### Strata
 
 [Strata](https://github.com/Niko1221/Strata) is detected from
-`serve/server.py --engine strata`, on its `--port` (8095 when absent). The
+`serve/server.py --engine strata`, `python -m serve.server --engine strata` or
+`strata serve`, on its `--port` (8095 when absent; `strata serve` falls back to
+the config's `port`), and over HTTP from `/health`. The
 model name, the first GGUF shard (`--native`) and `--max-context` are read
 from the `--config` JSON, so the header shows the model's layers and experts.
 The native `strata --serve` child holds the GPU memory and is folded into the
@@ -1042,8 +1065,9 @@ accepts `text/plain` in Prometheus text under vLLM's metric names, so the
 poll asks for `application/json` alone; a server reached by `--endpoint` is
 recognised by the `strata:` samples in that text and then read as JSON
 (without that it would be taken for vLLM). Prefill progress and generated tokens come from `live`;
-the prefix reuse and the server's own prefill and decode times are only
-known once a request ends, so while one runs cache hit shows "—". A
+the server's own prefill and decode times are only known once a request ends.
+Cache hit is live where the server sends `live.reused`; on older servers, and
+with batched requests, it shows "—" until the request ends. A
 live prefill rate uses the engine's `live.prefill_tok_s_mean`, not progress
 divided by a poll interval (progress includes reused prefix positions).
 On engines without that field, the rate stays zero until completion; the

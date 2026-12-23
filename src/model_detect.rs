@@ -114,7 +114,13 @@ impl DetectedModel {
 
     /// Whether this looks like a bare daemon with nothing loaded.
     fn is_idle_daemon(&self) -> bool {
-        self.mem_used_mb == 0 && self.path.is_none() && self.gguf.is_none()
+        // A Strata server whose config cannot be read has no path either
+        // (and Windows reports no GPU memory), but it is serving a model.
+        self.mem_used_mb == 0
+            && self.path.is_none()
+            && self.gguf.is_none()
+            && !crate::strata::is_family(&self.engine)
+            && self.engine != "llama.cpp"
     }
 
     /// The engine as the panels name it: a llama-server that Ollama started
@@ -575,9 +581,18 @@ fn parent_pid(pid: u32) -> Option<u32> {
     ppid_from_stat(&txt)
 }
 
+/// The parent through sysinfo where there is no /proc (Windows, macOS).
 #[cfg(not(target_os = "linux"))]
-fn parent_pid(_pid: u32) -> Option<u32> {
-    None
+fn parent_pid(pid: u32) -> Option<u32> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.process(pid)?.parent().map(|p| p.as_u32())
 }
 
 /// Native `strata --serve` under the Python HTTP front end is the engine
@@ -950,6 +965,8 @@ pub fn detect_models() -> Vec<DetectedModel> {
         );
     }
 
+    drop_venv_launchers(&mut by_pid);
+
     // An engine started through a wrapper script (`strata-inkling` split
     // builds run both halves from one `bash` launcher) has the server as a
     // grandparent: fold onto the nearest ancestor that serves.
@@ -1113,7 +1130,9 @@ pub fn detect_models() -> Vec<DetectedModel> {
             "ollama" => 0,
             _ => 1,
         };
-        std::cmp::Reverse((m.mem_used_mb, has_model, engine_rank))
+        // Strata leads whatever else is running, so it is the one on screen.
+        let strata = crate::strata::is_family(&m.engine);
+        std::cmp::Reverse((strata, m.mem_used_mb, has_model, engine_rank))
     });
     // An engine daemon with nothing loaded (ollama waiting for a request) is
     // noise next to a server that is actually serving a model.
@@ -1121,6 +1140,24 @@ pub fn detect_models() -> Vec<DetectedModel> {
         models.retain(|m| !m.is_idle_daemon());
     }
     models
+}
+
+/// A Windows virtual environment's `python.exe` is a launcher: it starts the
+/// real interpreter with the same arguments and waits for it, so one Strata
+/// server shows as two processes on one port. Keep the child, which is the
+/// one that serves and the engine's parent.
+fn drop_venv_launchers(by_pid: &mut std::collections::HashMap<u32, DetectedModel>) {
+    let launchers: Vec<u32> = by_pid
+        .values()
+        .filter(|m| crate::strata::is_family(&m.engine))
+        .filter_map(|m| {
+            let parent = by_pid.get(&parent_pid(m.pid)?)?;
+            (parent.engine == m.engine && parent.port == m.port).then_some(parent.pid)
+        })
+        .collect();
+    for pid in launchers {
+        by_pid.remove(&pid);
+    }
 }
 
 /// `tensor_split` (layers per host GPU index, as `layer_device` reads it)
@@ -1154,6 +1191,10 @@ fn split_from_halves(
 /// first GGUF shard and context size are in there, and for Maya the engine,
 /// its expert pack (which names the GGUF) and its cards.
 fn apply_strata_config(m: &mut DetectedModel) {
+    // The server also takes its key from the environment.
+    m.api_key = crate::rustingstrata::env_api_key(m.pid)
+        .and_then(|k| k.split(',').next().map(|k| k.trim().to_string()))
+        .filter(|k| !k.is_empty());
     let Some(path) = crate::strata::config_path(&m.cmdline, process_cwd(m.pid).as_deref()) else {
         return;
     };
@@ -1181,7 +1222,14 @@ fn apply_strata_config(m: &mut DetectedModel) {
     if m.ctx_max.is_none() {
         m.ctx_max = cfg.max_context;
     }
-    m.api_key = cfg.api_key;
+    // `strata serve` binds the config's port when the command names none;
+    // `server.py` itself does not read it.
+    if let Some(port) = cfg.port {
+        if !crate::strata::names_port(&m.cmdline) && !m.cmdline.contains("server.py") {
+            m.port = Some(port);
+        }
+    }
+    m.api_key = m.api_key.take().or(cfg.api_key);
     // The engine's own GPU memory names its cards; the config is the
     // fallback when the driver lists no processes.
     if m.gpu_indices.is_empty() {
@@ -1380,6 +1428,23 @@ fn is_tabby_main(cmdline: &str) -> bool {
     })
 }
 
+/// A `.gguf` path with spaces in it, which the joined command line has cut
+/// into several tokens (`-m D:\My Models\a.gguf`). `None` when the first
+/// token is a whole value by itself.
+fn spaced_gguf(tokens: &[&str]) -> Option<String> {
+    let is_gguf = |t: &str| t.to_ascii_lowercase().ends_with(".gguf");
+    if is_gguf(tokens.first()?) {
+        return None;
+    }
+    let value: Vec<&str> = tokens
+        .iter()
+        .take_while(|t| !t.starts_with("--"))
+        .copied()
+        .collect();
+    let end = value.iter().position(|t| is_gguf(t))?;
+    Some(value[..=end].join(" "))
+}
+
 fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
     let tokens: Vec<&str> = cmdline.split_whitespace().collect();
     let interpreter = tokens.first().map(|t| is_interpreter(t)).unwrap_or(false);
@@ -1423,6 +1488,11 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
                 // value is still a token to skip past.
                 let is_model = !(t == "-m" && interpreter);
                 if let Some(v) = next() {
+                    let v = if inline.is_none() && is_model {
+                        spaced_gguf(&tokens[i + 1..]).unwrap_or(v)
+                    } else {
+                        v
+                    };
                     if is_model {
                         let p = PathBuf::from(&v);
                         parsed.name = p
@@ -2992,6 +3062,99 @@ pub async fn probe_local_endpoints(auth: &crate::observe::HttpAuth) -> Vec<Detec
     models
 }
 
+/// Ports a Strata server is looked for on: its own defaults (8080 from setup,
+/// 8095 from the bare server) and the ones people move it to when llama.cpp
+/// already holds 8080.
+fn strata_ports() -> impl Iterator<Item = u16> {
+    (8080..=8099).chain([5000, 7000, 7001, 8000, 8001, 8888, 9000])
+}
+
+/// Strata servers answering on this machine, asked over HTTP. `/health` names
+/// the service without a key, so this finds a server whose command line says
+/// nothing (started as administrator, in a container, by another launcher).
+pub async fn probe_strata(auth: &crate::observe::HttpAuth) -> Vec<DetectedModel> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for port in strata_ports() {
+        let auth = auth.clone();
+        tasks.spawn(async move {
+            if strata_answers("127.0.0.1", port, &auth).await {
+                probe_endpoint("127.0.0.1", port, "", &auth).await
+            } else {
+                None
+            }
+        });
+    }
+    let mut models = Vec::new();
+    while let Some(res) = tasks.join_next().await {
+        if let Ok(Some(m)) = res {
+            if crate::strata::is_family(&m.engine) {
+                models.push(m);
+            }
+        }
+    }
+    models.sort_by_key(|m| m.port);
+    models
+}
+
+/// Whether a Strata server answers `/health` at this address.
+pub async fn strata_answers(host: &str, port: u16, auth: &crate::observe::HttpAuth) -> bool {
+    let connect = tokio::net::TcpStream::connect((host, port));
+    let open = tokio::time::timeout(std::time::Duration::from_millis(150), connect)
+        .await
+        .is_ok_and(|r| r.is_ok());
+    open && crate::strata::poll_health(host, port, auth).await.is_some()
+}
+
+/// Whether any Strata server answers: on the ports of the ones already known,
+/// else on the usual ones.
+pub async fn any_strata(known: Vec<(String, u16)>, auth: crate::observe::HttpAuth) -> bool {
+    let targets = if known.is_empty() {
+        strata_ports()
+            .map(|p| ("127.0.0.1".to_string(), p))
+            .collect()
+    } else {
+        known
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for (host, port) in targets {
+        let auth = auth.clone();
+        tasks.spawn(async move { strata_answers(&host, port, &auth).await });
+    }
+    while let Some(res) = tasks.join_next().await {
+        if res.unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Combine the process list with the Strata servers that answered over HTTP,
+/// Strata first. What answers on a port is the truth: a server only assumed
+/// to be there (its default port) gives way.
+pub fn merge_strata(models: &mut Vec<DetectedModel>, answered: Vec<DetectedModel>) {
+    let family = |m: &DetectedModel| crate::strata::is_family(&m.engine);
+    let ports: Vec<Option<u16>> = answered.iter().map(|m| m.port).collect();
+    for s in answered {
+        if let Some(at) = models.iter().position(|m| m.port == s.port) {
+            if !family(&models[at]) {
+                models[at] = s;
+            }
+        } else if let Some(m) = models.iter_mut().find(|m| {
+            family(m)
+                && m.port.is_some()
+                && !ports.contains(&m.port)
+                && !crate::strata::names_port(&m.cmdline)
+        }) {
+            // Its process is known and its port was a guess.
+            m.port = s.port;
+            m.host = s.host;
+        } else {
+            models.push(s);
+        }
+    }
+    models.sort_by_key(|m| !family(m));
+}
+
 fn probe_hosts() -> Vec<String> {
     #[allow(unused_mut)]
     let mut hosts = vec!["127.0.0.1".to_string()];
@@ -3020,6 +3183,30 @@ fn extra_probe_ips(ips: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_model_path_with_spaces_is_read_whole() {
+        let p = super::parse_cmdline(
+            "llama-server.exe",
+            "llama-server.exe -m /My Models/Qwen 3.8.gguf --port 8081 -c 4096",
+        );
+        assert_eq!(
+            p.path,
+            Some(std::path::PathBuf::from("/My Models/Qwen 3.8.gguf"))
+        );
+        assert_eq!((p.port, p.ctx_max), (Some(8081), Some(4096)));
+        // A plain value, with another model's file later on the line.
+        let p = super::parse_cmdline(
+            "llama-server",
+            "llama-server -m /m/a.gguf -md /m/draft.gguf",
+        );
+        assert_eq!(p.path, Some(std::path::PathBuf::from("/m/a.gguf")));
+        let p = super::parse_cmdline(
+            "llama-server",
+            "llama-server --model org/name --mmproj p.gguf",
+        );
+        assert_eq!(p.path, Some(std::path::PathBuf::from("org/name")));
+    }
+
     #[test]
     fn koboldcpp_launch_is_detected() {
         let cmd = "./koboldcpp-linux-x64 --model /m/Qwen3-8B-Q4_K_M.gguf --contextsize 16384 \
