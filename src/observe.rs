@@ -165,6 +165,9 @@ pub struct LiveStats {
     pub engine_label: Option<String>,
     /// Threads the engine says it computes on the CPU with (Maya `cpu_threads`).
     pub engine_threads: Option<u32>,
+    /// The engine's own version or build number (`b9123`, `0.2.34`), read from
+    /// the running server, so it is right after an update too.
+    pub build: Option<String>,
     /// The server's token counters move only when a request ends (KoboldCpp,
     /// TGI, TensorRT-LLM), so a request in flight is shown busy rather than
     /// guessed into prefill, and its first token and prefill are timed only
@@ -397,6 +400,8 @@ pub struct LlamaProps {
     pub model_alias: Option<String>,
     /// `modalities.vision`: a projector is loaded. Absent on older servers.
     pub vision: Option<bool>,
+    /// `build_info`, shortened by [`short_build`].
+    pub build: Option<String>,
 }
 
 pub async fn poll_llama_props(host: &str, port: u16, auth: &HttpAuth) -> Option<LlamaProps> {
@@ -417,7 +422,30 @@ pub fn parse_llama_props(body: &str) -> Option<LlamaProps> {
             .get("modalities")
             .and_then(|m| m.get("vision"))
             .and_then(|x| x.as_bool()),
+        build: v
+            .get("build_info")
+            .and_then(|x| x.as_str())
+            .and_then(short_build),
     })
+}
+
+/// The part of a build string worth a header's width, whatever its form:
+/// `b9123-1a2b3c4` is `b9123`, `Strata 0.2.34` is `0.2.34`. A string with no
+/// digit names no build.
+pub fn short_build(raw: &str) -> Option<String> {
+    let word = raw
+        .split_whitespace()
+        .find(|w| w.chars().any(|c| c.is_ascii_digit()))?
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let numbered_build = |w: &str| {
+        w.strip_prefix('b')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let short = match word.split_once('-') {
+        Some((head, _)) if numbered_build(head) => head,
+        _ => word,
+    };
+    Some(short.chars().take(20).collect())
 }
 
 pub fn parse_slots(body: &str) -> Option<LiveStats> {
@@ -498,6 +526,7 @@ pub fn parse_slots(body: &str) -> Option<LiveStats> {
         tiers: None,
         engine_label: None,
         engine_threads: None,
+        build: None,
         phase_unknown: false,
     })
 }

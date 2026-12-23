@@ -1300,6 +1300,7 @@ fn looks_like_llm(process_name: &str, cmdline: &str) -> bool {
     };
     keys.iter().any(|k| p.contains(k))
         || c.split_whitespace().any(token_matches)
+        || is_llama_server(process_name, cmdline)
         || crate::strata::is_server(cmdline)
         || crate::strata::is_native_run(process_name, cmdline)
         || crate::rustingstrata::is_server(process_name, cmdline)
@@ -1311,6 +1312,19 @@ fn looks_like_llm(process_name: &str, cmdline: &str) -> bool {
         || crate::koboldcpp::is_server(process_name, cmdline)
         || crate::engines::engine_name(cmdline).is_some()
         || names_a_model(cmdline)
+}
+
+/// llama.cpp's server under any build's file name: `llama-server-b9123.exe`,
+/// `llama_server`, `llama-b9123-server`, or the single `llama serve` program.
+fn is_llama_server(process_name: &str, cmdline: &str) -> bool {
+    let argv0 = crate::strata::argv0_base(process_name, cmdline).replace('_', "-");
+    argv0.starts_with("llama")
+        && (argv0.contains("server")
+            || cmdline
+                .split_whitespace()
+                .skip(1)
+                .take(3)
+                .any(|t| matches!(t, "serve" | "server")))
 }
 
 /// Interpreters whose `-m` means "run this module", not "load this model".
@@ -1401,7 +1415,10 @@ fn engine_from(process_name: &str, cmdline: &str) -> String {
         engine.into()
     } else if blob.contains("ninfer-serve") {
         "ninfer".into()
-    } else if blob.contains("llama-server") || blob.contains("llama.cpp") {
+    } else if blob.contains("llama-server")
+        || blob.contains("llama.cpp")
+        || is_llama_server(process_name, cmdline)
+    {
         "llama.cpp".into()
     } else if crate::rapid_mlx::is_server(cmdline) {
         "rapid_mlx".into()
@@ -3069,85 +3086,168 @@ fn strata_ports() -> impl Iterator<Item = u16> {
     (8080..=8099).chain([5000, 7000, 7001, 8000, 8001, 8888, 9000])
 }
 
-/// Strata servers answering on this machine, asked over HTTP. `/health` names
-/// the service without a key, so this finds a server whose command line says
+/// Strata and llama.cpp servers answering on this machine, asked over HTTP.
+/// They are known by what they answer, not by a program name or a version, so
+/// this finds a renamed or newer build, and a server whose command line says
 /// nothing (started as administrator, in a container, by another launcher).
-pub async fn probe_strata(auth: &crate::observe::HttpAuth) -> Vec<DetectedModel> {
+pub async fn probe_engines(auth: &crate::observe::HttpAuth) -> Vec<DetectedModel> {
     let mut tasks = tokio::task::JoinSet::new();
     for port in strata_ports() {
         let auth = auth.clone();
         tasks.spawn(async move {
-            if strata_answers("127.0.0.1", port, &auth).await {
-                probe_endpoint("127.0.0.1", port, "", &auth).await
-            } else {
-                None
-            }
+            let engine = engine_answering("127.0.0.1", port, &auth).await?;
+            let m = probe_endpoint("127.0.0.1", port, "", &auth).await?;
+            (crate::strata::is_family(&m.engine) || m.engine == engine).then_some(m)
         });
     }
     let mut models = Vec::new();
     while let Some(res) = tasks.join_next().await {
         if let Ok(Some(m)) = res {
-            if crate::strata::is_family(&m.engine) {
-                models.push(m);
-            }
+            models.push(m);
         }
     }
     models.sort_by_key(|m| m.port);
     models
 }
 
-/// Whether a Strata server answers `/health` at this address.
-pub async fn strata_answers(host: &str, port: u16, auth: &crate::observe::HttpAuth) -> bool {
+/// Which of the two engines answers at this address: Strata's `/health` names
+/// its service, llama.cpp's `/props` has its generation settings.
+async fn engine_answering(
+    host: &str,
+    port: u16,
+    auth: &crate::observe::HttpAuth,
+) -> Option<&'static str> {
     let connect = tokio::net::TcpStream::connect((host, port));
-    let open = tokio::time::timeout(std::time::Duration::from_millis(150), connect)
+    tokio::time::timeout(std::time::Duration::from_millis(150), connect)
         .await
-        .is_ok_and(|r| r.is_ok());
-    open && crate::strata::poll_health(host, port, auth).await.is_some()
+        .ok()?
+        .ok()?;
+    if crate::strata::poll_health(host, port, auth).await.is_some() {
+        return Some("strata");
+    }
+    let props = crate::observe::http_get(host, port, "/props", auth)
+        .await
+        .ok()?;
+    if crate::rustingstrata::parse_props(&props).is_some() {
+        return None;
+    }
+    crate::observe::parse_llama_props(&props).map(|_| "llama.cpp")
 }
 
-/// Whether any Strata server answers: on the ports of the ones already known,
-/// else on the usual ones.
-pub async fn any_strata(known: Vec<(String, u16)>, auth: crate::observe::HttpAuth) -> bool {
-    let targets = if known.is_empty() {
-        strata_ports()
-            .map(|p| ("127.0.0.1".to_string(), p))
-            .collect()
-    } else {
-        known
-    };
+/// One server as the watch sees it: enough to notice that something started,
+/// finished loading or went away, and cheap enough to ask every second or two
+/// (no driver query, no model file read).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Sighting {
+    /// 0 for a server found over HTTP only.
+    pub pid: u32,
+    pub port: Option<u16>,
+    pub engine: String,
+    /// It answers `/health`: a server still loading its model does not.
+    pub ready: bool,
+}
+
+/// Every server there is right now, sorted. `known` are the addresses on
+/// screen with no process behind them, which only a connection can tell from
+/// gone ones.
+pub async fn sight_servers(
+    known: Vec<(String, u16)>,
+    auth: crate::observe::HttpAuth,
+) -> Vec<Sighting> {
+    let procs = tokio::task::spawn_blocking(|| {
+        walk_proc_llms()
+            .into_iter()
+            .map(|(pid, name, cmdline)| {
+                let p = parse_cmdline(&name, &cmdline);
+                (pid, p.host, p.port, p.engine)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let taken: std::collections::HashSet<u16> = procs.iter().filter_map(|p| p.2).collect();
     let mut tasks = tokio::task::JoinSet::new();
-    for (host, port) in targets {
+    for (pid, host, port, engine) in procs {
         let auth = auth.clone();
-        tasks.spawn(async move { strata_answers(&host, port, &auth).await });
+        tasks.spawn(async move {
+            let ready = match port {
+                Some(port) => crate::observe::http_get(&host, port, "/health", &auth)
+                    .await
+                    .is_ok(),
+                None => false,
+            };
+            Some(Sighting {
+                pid,
+                port,
+                engine,
+                ready,
+            })
+        });
     }
+    for port in strata_ports().filter(|p| !taken.contains(p)) {
+        let auth = auth.clone();
+        tasks.spawn(async move {
+            engine_answering("127.0.0.1", port, &auth)
+                .await
+                .map(|engine| Sighting {
+                    pid: 0,
+                    port: Some(port),
+                    engine: engine.into(),
+                    ready: true,
+                })
+        });
+    }
+    for (host, port) in known {
+        if taken.contains(&port) || strata_ports().any(|p| p == port) {
+            continue;
+        }
+        tasks.spawn(async move {
+            let connect = tokio::net::TcpStream::connect((host.as_str(), port));
+            tokio::time::timeout(std::time::Duration::from_millis(500), connect)
+                .await
+                .is_ok_and(|r| r.is_ok())
+                .then(|| Sighting {
+                    pid: 0,
+                    port: Some(port),
+                    engine: String::new(),
+                    ready: true,
+                })
+        });
+    }
+    let mut seen = Vec::new();
     while let Some(res) = tasks.join_next().await {
-        if res.unwrap_or(false) {
-            return true;
+        if let Ok(Some(s)) = res {
+            seen.push(s);
         }
     }
-    false
+    seen.sort_unstable();
+    seen
 }
 
-/// Combine the process list with the Strata servers that answered over HTTP,
-/// Strata first. What answers on a port is the truth: a server only assumed
-/// to be there (its default port) gives way.
-pub fn merge_strata(models: &mut Vec<DetectedModel>, answered: Vec<DetectedModel>) {
+/// Combine the process list with the servers that answered over HTTP, Strata
+/// first. What answers on a port is the truth: a server only assumed to be
+/// there (its default port) gives way, and a program of an unknown name gets
+/// the engine it answers as.
+pub fn merge_answered(models: &mut Vec<DetectedModel>, answered: Vec<DetectedModel>) {
     let family = |m: &DetectedModel| crate::strata::is_family(&m.engine);
     let ports: Vec<Option<u16>> = answered.iter().map(|m| m.port).collect();
     for s in answered {
         if let Some(at) = models.iter().position(|m| m.port == s.port) {
-            if !family(&models[at]) {
-                models[at] = s;
+            let m = &mut models[at];
+            if m.engine == "llm" {
+                m.engine = s.engine;
+            } else if family(&s) && !family(m) {
+                *m = s;
             }
         } else if let Some(m) = models.iter_mut().find(|m| {
-            family(m)
-                && m.port.is_some()
+            (m.engine == s.engine || family(m) && family(&s) || m.engine == "llm")
                 && !ports.contains(&m.port)
                 && !crate::strata::names_port(&m.cmdline)
         }) {
             // Its process is known and its port was a guess.
             m.port = s.port;
             m.host = s.host;
+            m.engine = s.engine;
         } else {
             models.push(s);
         }
@@ -3183,6 +3283,33 @@ fn extra_probe_ips(ips: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn llama_server_is_known_under_any_build_name() {
+        for (name, cmd) in [
+            (
+                "llama-server-b9123.exe",
+                r"C:\ai tools\llama-server-b9123.exe -m a.gguf --port 8081",
+            ),
+            ("llama_server", "./llama_server -m a.gguf"),
+            (
+                "llama-b10250-server",
+                "/opt/llama-b10250-server --port 9001 -hf org/name",
+            ),
+            (
+                "llama.exe",
+                r"D:\llama-b10250-bin-win-cuda\llama.exe serve -m a.gguf",
+            ),
+        ] {
+            assert!(super::looks_like_llm(name, cmd), "{cmd}");
+            assert_eq!(super::engine_from(name, cmd), "llama.cpp", "{cmd}");
+        }
+        assert!(!super::is_llama_server(
+            "llama-bench",
+            "llama-bench -m a.gguf"
+        ));
+        assert!(!super::is_llama_server("vim", "vim llama-server.md"));
+    }
+
     #[test]
     fn a_model_path_with_spaces_is_read_whole() {
         let p = super::parse_cmdline(

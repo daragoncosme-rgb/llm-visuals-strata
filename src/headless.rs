@@ -2,7 +2,7 @@
 //! dashboard runs as a daemon. Nothing is drawn and nothing is written to
 //! stdout; operational events go to stderr, one `llm-visuals: ...` line each.
 
-use crate::model_detect::DetectedModel;
+use crate::model_detect::{DetectedModel, Sighting};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -117,9 +117,10 @@ impl ClientWatch {
 
 /// Whether a discovery found a different set of servers than the one being
 /// watched. Servers are told apart by `DetectedModel::key` (the pid, or the
-/// port when the pid is unknown) and port, in any order.
-pub fn set_differs(have: &[(u32, Option<u16>)], found: &[(u32, Option<u16>)]) -> bool {
-    let sorted = |v: &[(u32, Option<u16>)]| {
+/// port when the pid is unknown), port and engine (a port can pass from
+/// llama.cpp to Strata with no process to tell them apart), in any order.
+pub fn set_differs<T: Ord + Clone>(have: &[T], found: &[T]) -> bool {
+    let sorted = |v: &[T]| {
         let mut v = v.to_vec();
         v.sort_unstable();
         v
@@ -127,17 +128,57 @@ pub fn set_differs(have: &[(u32, Option<u16>)], found: &[(u32, Option<u16>)]) ->
     sorted(have) != sorted(found)
 }
 
-/// A server process that no longer exists (Linux: no `/proc/<pid>`). Always
-/// false for pid 0 (an endpoint with no known process) and off Linux.
-pub fn pid_gone(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        pid != 0 && !std::path::Path::new(&format!("/proc/{pid}")).exists()
+/// Turns a stream of looks at the running servers into "something changed".
+/// A look counts once the next one agrees with it, so one late answer from a
+/// busy server, or a process caught halfway through starting, is not a change.
+#[derive(Default)]
+pub struct ServerWatch {
+    settled: Option<Vec<Sighting>>,
+    pending: Option<Vec<Sighting>>,
+}
+
+/// What a settled change calls for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Look again; rebuild only if the set of servers differs.
+    Look,
+    /// A server became ready: read it again even if the set is the same, as
+    /// what it said while loading was incomplete.
+    Ready,
+}
+
+impl ServerWatch {
+    pub fn observe(&mut self, seen: Vec<Sighting>) -> Option<Change> {
+        if self.settled.as_ref() == Some(&seen) {
+            self.pending = None;
+            return None;
+        }
+        if self.pending.as_ref() != Some(&seen) {
+            self.pending = Some(seen);
+            return None;
+        }
+        self.pending = None;
+        let before = self.settled.replace(seen.clone());
+        let was_ready = |s: &Sighting| {
+            before
+                .iter()
+                .flatten()
+                .any(|b| b.ready && b.pid == s.pid && b.port == s.port)
+        };
+        // The first look counts too: the scan at launch may have met a server
+        // that was still starting.
+        let rose = seen.iter().any(|s| s.ready && !was_ready(s));
+        Some(if rose { Change::Ready } else { Change::Look })
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        false
+
+    /// Whether something answers on this port, as of the last settled look.
+    pub fn ready(&self, port: Option<u16>) -> bool {
+        port.is_some()
+            && self
+                .settled
+                .iter()
+                .flatten()
+                .any(|s| s.ready && s.port == port)
     }
 }
 
@@ -220,26 +261,65 @@ mod tests {
     }
 
     #[test]
-    fn set_differs_ignores_order_only() {
-        let a = [(10, Some(8080)), (11, Some(8081))];
-        assert!(!set_differs(&a, &[(11, Some(8081)), (10, Some(8080))]));
-        assert!(!set_differs(&[], &[]));
-        assert!(set_differs(&a, &[(10, Some(8080))]));
-        assert!(set_differs(&[], &a));
-        // Same pid on another port, or a pid that became known: a change.
-        assert!(set_differs(&[(10, Some(8080))], &[(10, Some(9090))]));
-        assert!(set_differs(
-            &[(0x8000_1F90, Some(8080))],
-            &[(10, Some(8080))]
-        ));
+    fn the_watch_waits_for_two_equal_looks() {
+        let at = |pid, port, ready| Sighting {
+            pid,
+            port: Some(port),
+            engine: "llama.cpp".into(),
+            ready,
+        };
+        let mut w = ServerWatch::default();
+        assert_eq!(w.observe(vec![]), None);
+        assert_eq!(w.observe(vec![]), Some(Change::Look));
+        assert_eq!(w.observe(vec![]), None);
+        // Already answering at the first look.
+        let mut early = ServerWatch::default();
+        assert_eq!(early.observe(vec![at(1, 8080, true)]), None);
+        assert_eq!(early.observe(vec![at(1, 8080, true)]), Some(Change::Ready));
+        // Starts, loads, then answers.
+        assert_eq!(w.observe(vec![at(1, 8080, false)]), None);
+        assert_eq!(w.observe(vec![at(1, 8080, false)]), Some(Change::Look));
+        assert!(!w.ready(Some(8080)));
+        assert_eq!(w.observe(vec![at(1, 8080, true)]), None);
+        assert_eq!(w.observe(vec![at(1, 8080, true)]), Some(Change::Ready));
+        assert!(w.ready(Some(8080)));
+        // One late answer is nothing.
+        assert_eq!(w.observe(vec![at(1, 8080, false)]), None);
+        assert_eq!(w.observe(vec![at(1, 8080, true)]), None);
+        // Restarted between two looks: the same port, another process.
+        assert_eq!(w.observe(vec![at(2, 8080, true)]), None);
+        assert_eq!(w.observe(vec![at(2, 8080, true)]), Some(Change::Ready));
+        // Gone.
+        assert_eq!(w.observe(vec![]), None);
+        assert_eq!(w.observe(vec![]), Some(Change::Look));
+        assert!(!w.ready(Some(8080)));
+        assert!(!w.ready(None));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn pid_gone_sees_dead_processes() {
-        assert!(!pid_gone(std::process::id()));
-        assert!(!pid_gone(0));
-        assert!(pid_gone(u32::MAX - 1));
+    fn set_differs_ignores_order_only() {
+        let a = [(10, Some(8080), "x"), (11, Some(8081), "x")];
+        assert!(!set_differs(
+            &a,
+            &[(11, Some(8081), "x"), (10, Some(8080), "x")]
+        ));
+        assert!(!set_differs(&a[..0], &[]));
+        assert!(set_differs(&a, &[(10, Some(8080), "x")]));
+        assert!(set_differs(&[], &a));
+        // Same pid on another port, or a pid that became known: a change.
+        assert!(set_differs(
+            &[(10, Some(8080), "x")],
+            &[(10, Some(9090), "x")]
+        ));
+        assert!(set_differs(
+            &[(0x8000_1F90_u32, Some(8080), "x")],
+            &[(10, Some(8080), "x")]
+        ));
+        // Another engine on the same port.
+        assert!(set_differs(
+            &[(1, Some(8080), "llama.cpp")],
+            &[(1, Some(8080), "strata")]
+        ));
     }
 
     #[test]

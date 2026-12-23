@@ -7,13 +7,17 @@ what differs:
 - **Strata is found however it was started**: the desktop app and Control
   (`python -m serve.server`), `START-HERE.bat` (`serve/server.py`) and
   `strata serve`. If its process cannot be read, it is found by asking
-  `/health` on ports 8080-8099 and a few other usual ones.
+  ports 8080-8099 and a few other usual ones, as is llama.cpp.
 - **Strata leads when llama.cpp is also running.** llama.cpp stays in the
   `MODELS` list; `Tab` or `1`-`9` switches.
-- **It follows Strata by itself**: a Strata that starts later takes over within
-  a few seconds, and llama.cpp comes back when it stops. No `r` needed.
-- **The detected engine is named** in the header (`engine strata`,
-  `engine llama.cpp`) and on each row of the `MODELS` list.
+- **It follows the servers by itself**: open, close or restart llama.cpp and
+  Strata in any order and the screen follows within a few seconds. A Strata
+  that becomes ready takes the screen. No `r` needed.
+- **Any build or version**: an engine is known by what it answers, so a new
+  build number or a renamed executable is still recognised.
+- **The detected engine and its version are named** in the header
+  (`engine strata 0.2.34`, `engine llama.cpp b9123`), and the engine on each
+  row of the `MODELS` list.
 - **Cache hit is live during a Strata request**, as with llama.cpp, on servers
   that report `live.reused`.
 - **Windows**: folders with spaces, and the double `python.exe` of a virtual

@@ -974,6 +974,14 @@ impl Renderer {
                             m.engine_label().to_string(),
                             st(engine_rgb(m)).add_modifier(Modifier::BOLD),
                         ),
+                        Span::styled(
+                            d.live
+                                .build
+                                .as_ref()
+                                .map(|b| format!(" {b}"))
+                                .unwrap_or_default(),
+                            st(pal::TEXT_DIM),
+                        ),
                     ],
                 ));
                 if m.pid != 0 {

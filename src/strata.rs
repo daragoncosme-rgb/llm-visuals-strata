@@ -119,6 +119,8 @@ pub struct StrataMetrics {
     pub vram: Option<VramSplit>,
     /// `engine.model_label`, e.g. `DeepSeek V4.1 · EXL3 2.9 bpw`.
     pub label: Option<String>,
+    /// `engine.version`.
+    pub version: Option<String>,
     /// `engine.cpu_threads`: the threads Maya's CPU lane computes with.
     pub cpu_threads: Option<u32>,
     /// The server is Basalt's (`models[].owned_by == "basalt"`).
@@ -404,6 +406,12 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
             .and_then(|m| m.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        version: ["version", "engine"]
+            .iter()
+            .filter_map(|k| engine.get(*k)?.as_str())
+            // Some engines put their own long name there, not a version.
+            .filter(|s| !s.starts_with("strata-"))
+            .find_map(crate::observe::short_build),
         cpu_threads: usize_at(engine, "cpu_threads")
             .filter(|n| *n > 0)
             .map(|n| n as u32),
@@ -554,7 +562,7 @@ pub fn parse_health(body: &str) -> Option<StrataHealth> {
     let v: Value = serde_json::from_str(body).ok()?;
     let service = v.get("service").and_then(|s| s.as_str());
     let basalt = service == Some("basalt");
-    let strata = service == Some("strata") || basalt;
+    let strata = service.is_some_and(|s| s.to_ascii_lowercase().starts_with("strata")) || basalt;
     // Maya names no service; its version beside the MCP switch is its own.
     let maya = !strata
         && v.get("version").is_some_and(Value::is_string)
@@ -627,6 +635,7 @@ pub fn live_stats(m: &StrataMetrics) -> LiveStats {
         tiers: m.tiers.clone(),
         engine_label: m.label.clone(),
         engine_threads: m.cpu_threads,
+        build: m.version.clone(),
         weight_gb: m.vram.map(|v| v.weights_gb),
         kv_cache_gb: m.vram.map(|v| v.kv_gb),
         graph_gb: m.vram.map(|v| v.other_gb),
@@ -764,7 +773,7 @@ pub fn is_family(engine: &str) -> bool {
 }
 
 /// The base name of argv[0], lower-cased, without `.exe`.
-fn argv0_base(process_name: &str, cmdline: &str) -> String {
+pub(crate) fn argv0_base(process_name: &str, cmdline: &str) -> String {
     let argv0 = windows_argv0(cmdline)
         .or_else(|| cmdline.split_whitespace().next())
         .unwrap_or(process_name);
@@ -853,7 +862,11 @@ pub fn server_engine(cmdline: &str) -> Option<&'static str> {
                 .then(|| toks.get(i + 1).copied())
                 .flatten()
         })?;
-        ["strata", "maya"].into_iter().find(|e| *e == v)
+        // `strata`, and a versioned or per-model spelling of it.
+        ["strata", "maya"].into_iter().find(|e| {
+            v.strip_prefix(e)
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphabetic()))
+        })
     })
 }
 
@@ -867,7 +880,12 @@ pub fn is_native_binary(process_name: &str, cmdline: &str) -> bool {
     }
     ["strata", "maya", "basalt"]
         .iter()
-        .any(|n| base == *n || base.strip_prefix(n).is_some_and(|r| r.starts_with('-')))
+        // `strata`, `strata-q36`, `strata_0.2.35`, `strata0.2.35`: the name, then
+        // anything but more letters.
+        .any(|n| {
+            base.strip_prefix(n)
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphabetic()))
+        })
 }
 
 /// Engine name for a native binary: `maya` when argv0 is `maya` / `maya-*`,
@@ -1587,6 +1605,49 @@ mod tests {
         ] {
             assert_eq!(server_engine(cmd), None, "{cmd}");
         }
+    }
+
+    #[test]
+    fn other_versions_and_builds_are_recognised() {
+        for exe in [
+            "strata",
+            "strata-q36",
+            "strata_0.3.1",
+            "strata0.2.35",
+            "strata-0.9.0-cuda13",
+        ] {
+            assert!(
+                is_native_binary(exe, &format!("/opt/{exe} --serve")),
+                "{exe}"
+            );
+        }
+        assert!(!is_native_binary(
+            "stratagem",
+            "/usr/games/stratagem --serve"
+        ));
+        assert_eq!(
+            server_engine("python -m serve.server --engine strata-0.3 --config a.json"),
+            Some("strata")
+        );
+        assert!(parse_health(r#"{"service":"strata/0.3.1","model":"m"}"#).is_some());
+        assert!(parse_health(r#"{"service":"rustingstrata","model":"m"}"#).is_none());
+        let version = |engine: &str| {
+            let doc = format!(r#"{{"engine":{engine},"live":{{"state":"idle"}}}}"#);
+            live_stats(&parse_metrics(&doc).unwrap()).build
+        };
+        assert_eq!(
+            version(r#"{"version":"0.2.34"}"#).as_deref(),
+            Some("0.2.34")
+        );
+        assert_eq!(
+            version(r#"{"engine":"1.0.0-rc2"}"#).as_deref(),
+            Some("1.0.0-rc2")
+        );
+        assert_eq!(version("{}"), None);
+        let b = crate::observe::short_build;
+        assert_eq!(b("b9123-1a2b3c4").as_deref(), Some("b9123"));
+        assert_eq!(b("Strata 0.2.34").as_deref(), Some("0.2.34"));
+        assert_eq!(b("unknown"), None);
     }
 
     #[test]

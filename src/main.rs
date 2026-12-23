@@ -240,8 +240,8 @@ async fn discover(args: &Args, auth: &HttpAuth) -> (Vec<DetectedModel>, Option<S
     // A Strata server is watched even when another engine was found first and
     // its own process could not be read.
     if explicit_ep.is_none() {
-        let answered = model_detect::probe_strata(auth).await;
-        model_detect::merge_strata(&mut proc_models, answered);
+        let answered = model_detect::probe_engines(auth).await;
+        model_detect::merge_answered(&mut proc_models, answered);
     }
 
     // Filter process-detected models by PID if requested (exempt explicitly requested endpoints)
@@ -895,6 +895,10 @@ async fn poll_server(
     // load and per request, and every `/api/ps` is a line in Ollama's log.
     let mut ollama_status: Option<ollama::Status> = None;
     let mut ollama_due = Instant::now();
+    // The build is asked again now and then: behind one port the server can be
+    // updated and restarted without this poller being replaced.
+    let mut build: Option<String> = None;
+    let mut build_due = Instant::now();
     loop {
         let mut stats_opt = observe::poll_llama(&host, port, &auth).await;
         if let Some(link) = &ollama {
@@ -937,7 +941,14 @@ async fn poll_server(
                 metrics_ok = false;
             }
         }
-        if let Some(stats) = stats_opt {
+        if let Some(mut stats) = stats_opt {
+            if Instant::now() >= build_due {
+                build_due = Instant::now() + Duration::from_secs(15);
+                if let Some(p) = observe::poll_llama_props(&host, port, &auth).await {
+                    build = p.build;
+                }
+            }
+            stats.build = build.clone();
             let _ = live_tx.try_send((pid, stats));
         }
         // Real MoE routing needs the patched server (--expert-stats).
@@ -956,8 +967,9 @@ async fn poll_server(
     }
 }
 
-/// How often the dashboard looks whether a Strata server came or went.
-const STRATA_WATCH_EVERY: Duration = Duration::from_secs(4);
+/// How often the dashboard looks which servers are running. A change counts
+/// once two looks agree, so it shows within about two of these.
+const WATCH_EVERY: Duration = Duration::from_millis(1500);
 
 /// How often the regression flag re-reads the log.
 const REGRESS_EVERY: Duration = Duration::from_secs(60);
@@ -1242,10 +1254,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut slots: Vec<ModelSlot> = discovered.into_iter().map(ModelSlot::new).collect();
     let mut focus: usize = 0;
-    let mut strata_up = slots.iter().any(|s| strata::is_family(&s.model.engine));
-    let mut strata_watch: Option<tokio::task::JoinHandle<bool>> = None;
-    let mut strata_misses = 0u32;
-    let mut last_strata_check = Instant::now();
     if bench_config.is_some() && slots.iter().all(|s| s.model.port.is_none()) {
         return Err(endpoint_err
             .unwrap_or_else(|| "--bench: no inference server with a port was found".into())
@@ -1536,11 +1544,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut model_watch = headless::ModelWatch::default();
     let mut client_watch = headless::ClientWatch::default();
     let mut last_scan = Instant::now();
-    let mut last_alive_check = Instant::now();
     let mut last_bw_tick = Instant::now();
     type Scan = (Vec<DetectedModel>, Option<String>);
     let mut scan: Option<JoinHandle<Scan>> = None;
     let mut scanned: Option<Scan> = None;
+    // Which servers come and go while the dashboard runs.
+    let mut watch = headless::ServerWatch::default();
+    let mut look: Option<JoinHandle<Vec<model_detect::Sighting>>> = None;
+    let mut last_look: Option<Instant> = None;
+    let mut changed: Option<headless::Change> = None;
+    // Set when the running scan must be applied even to the same set.
+    let mut reread = false;
+    let mut strata_led = slots.iter().any(|s| strata::is_family(&s.model.engine));
     let mut replay_end: Option<Instant> = None;
     let stop = if headless {
         let source = if args.demo {
@@ -1785,36 +1800,56 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if headless && !args.demo && replay.is_none() {
-            // Discovery runs on its own task and touches nothing; the pollers
-            // and slots are rebuilt only when it finds a different set.
+        // The dashboard follows the servers by itself: whichever starts, stops
+        // or restarts. Looking and scanning run on their own tasks and touch
+        // nothing; pollers and slots are rebuilt only when the set changed.
+        if !args.demo && replay.is_none() {
+            if look.as_ref().is_some_and(|h| h.is_finished()) {
+                if let Some(h) = look.take() {
+                    if let Ok(seen) = h.await {
+                        changed = match (watch.observe(seen), changed) {
+                            (_, Some(headless::Change::Ready)) => changed,
+                            (Some(c), _) => Some(c),
+                            (None, c) => c,
+                        };
+                    }
+                }
+            }
+            if look.is_none() && last_look.is_none_or(|t| t.elapsed() >= WATCH_EVERY) {
+                last_look = Some(Instant::now());
+                let known = slots
+                    .iter()
+                    .filter(|s| s.model.pid == 0)
+                    .filter_map(|s| Some((s.model.host.clone(), s.model.port?)))
+                    .collect();
+                look = Some(tokio::spawn(model_detect::sight_servers(
+                    known,
+                    auth.clone(),
+                )));
+            }
             if scan.as_ref().is_some_and(|h| h.is_finished()) {
-                if let Some(Ok((found, err))) = match scan.take() {
-                    Some(h) => Some(h.await),
-                    None => None,
-                } {
-                    let have: Vec<_> = slots
-                        .iter()
-                        .map(|s| (s.model.key(), s.model.port))
-                        .collect();
-                    let seen: Vec<_> = found.iter().map(|m| (m.key(), m.port)).collect();
-                    if headless::set_differs(&have, &seen) {
-                        scanned = Some((found, err));
-                        rescan = true;
-                    } else if let Some(e) = err {
-                        status = e;
+                if let Some(h) = scan.take() {
+                    let again = std::mem::take(&mut reread);
+                    if let Ok((found, err)) = h.await {
+                        let id = |m: &DetectedModel| (m.key(), m.port, m.engine.clone());
+                        let have: Vec<_> = slots.iter().map(|s| id(&s.model)).collect();
+                        let seen: Vec<_> = found.iter().map(id).collect();
+                        if again || headless::set_differs(&have, &seen) {
+                            scanned = Some((found, err));
+                            rescan = true;
+                        } else if let Some(e) = err {
+                            status = e;
+                        }
                     }
                 }
             }
             if scan.is_none() {
-                // A server that died is noticed within ~2 s on Linux; elsewhere
-                // by the periodic scan.
-                let gone = last_alive_check.elapsed() >= Duration::from_secs(2) && {
-                    last_alive_check = Instant::now();
-                    slots.iter().any(|s| headless::pid_gone(s.model.pid))
-                };
+                // The watch sees processes and Strata's ports; a server in a
+                // container shows only in a full scan.
                 let every = Duration::from_secs(if slots.is_empty() { 5 } else { 30 });
-                if gone || last_scan.elapsed() >= every {
+                let due = last_scan.elapsed() >= every && (headless || slots.is_empty());
+                if changed.is_some() || due {
+                    reread = changed.take() == Some(headless::Change::Ready);
                     last_scan = Instant::now();
                     let (a, au) = (args.clone(), auth.clone());
                     // detect_models() reads /proc and blocks: keep it off the
@@ -1826,35 +1861,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        // The dashboard follows Strata by itself: one that starts while
-        // llama.cpp is on screen takes over, and llama.cpp comes back when it
-        // stops. Only a change triggers a scan; a quiet server costs one
-        // `/health` every few seconds.
-        if !headless && !args.demo && replay.is_none() && args.endpoint_url().is_none() {
-            if strata_watch.as_ref().is_some_and(|h| h.is_finished()) {
-                if let Some(h) = strata_watch.take() {
-                    let up = h.await.unwrap_or(strata_up);
-                    // One late answer from a busy server is not an exit.
-                    strata_misses = if up { 0 } else { strata_misses + 1 };
-                    if up != strata_up && (up || strata_misses >= 2) {
-                        strata_up = up;
-                        rescan = true;
-                    }
-                }
-            }
-            if strata_watch.is_none() && last_strata_check.elapsed() >= STRATA_WATCH_EVERY {
-                last_strata_check = Instant::now();
-                let known = slots
-                    .iter()
-                    .filter(|s| strata::is_family(&s.model.engine))
-                    .filter_map(|s| Some((s.model.host.clone(), s.model.port?)))
-                    .collect();
-                strata_watch = Some(tokio::spawn(model_detect::any_strata(known, auth.clone())));
-            }
-        }
         if rescan {
             last_scan = Instant::now();
-            let had_strata = slots.iter().any(|s| strata::is_family(&s.model.engine));
+            let focused = slots.get(focus).map(|s| s.model.key());
             ui_changed = true;
             for h in pollers.drain(..) {
                 h.abort();
@@ -1866,7 +1875,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut kept: Vec<ModelSlot> = Vec::with_capacity(found.len());
             for m in found {
-                match slots.iter().position(|s| s.model.key() == m.key()) {
+                match slots
+                    .iter()
+                    .position(|s| s.model.key() == m.key() && s.model.engine == m.engine)
+                {
                     Some(pos) => {
                         let mut slot = slots.swap_remove(pos);
                         slot.num_layers = m.n_layers();
@@ -1883,14 +1895,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             slots = kept;
             // What the models now on the cards preallocated is the new normal.
             alert_state.rebaseline_vram();
-            focus = focus.min(slots.len().saturating_sub(1));
-            if !had_strata
-                && slots
-                    .first()
-                    .is_some_and(|s| strata::is_family(&s.model.engine))
-            {
-                focus = 0;
+            // Stay on the model being looked at, wherever it is listed now;
+            // a Strata that has just become ready takes the screen.
+            focus = slots
+                .iter()
+                .position(|s| Some(s.model.key()) == focused)
+                .unwrap_or(0);
+            let strata = slots
+                .iter()
+                .position(|s| strata::is_family(&s.model.engine) && watch.ready(s.model.port));
+            if let (Some(at), false) = (strata, strata_led) {
+                focus = at;
             }
+            strata_led = strata.is_some();
             slot_of = slots
                 .iter()
                 .enumerate()
@@ -3709,7 +3726,7 @@ mod tests {
     #[test]
     fn strata_leads_and_llamacpp_stays_listed() {
         let mut models = vec![found("llama.cpp", 8080, "llama-server --port 8080")];
-        model_detect::merge_strata(&mut models, vec![found("strata", 8081, "")]);
+        model_detect::merge_answered(&mut models, vec![found("strata", 8081, "")]);
         let got: Vec<_> = models
             .iter()
             .map(|m| (m.engine.as_str(), m.port.unwrap()))
@@ -3721,12 +3738,12 @@ mod tests {
     fn what_answers_on_a_port_beats_a_guess() {
         // llama-server seen by name only, assumed on its default port.
         let mut models = vec![found("llama.cpp", 8080, "llama-server.exe")];
-        model_detect::merge_strata(&mut models, vec![found("strata", 8080, "")]);
+        model_detect::merge_answered(&mut models, vec![found("strata", 8080, "")]);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].engine, "strata");
         // Strata's process is known, its port was assumed: the pid stays.
         let mut models = vec![found("strata", 8095, "python strata.py serve --profile x")];
-        model_detect::merge_strata(&mut models, vec![found("strata", 8083, "")]);
+        model_detect::merge_answered(&mut models, vec![found("strata", 8083, "")]);
         assert_eq!(models.len(), 1);
         assert_eq!((models[0].pid, models[0].port), (8095, Some(8083)));
     }

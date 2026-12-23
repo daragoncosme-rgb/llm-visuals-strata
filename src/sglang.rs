@@ -400,6 +400,7 @@ impl SglangAdapter {
             tiers: None,
             engine_label: None,
             engine_threads: None,
+            build: None,
             phase_unknown: false,
         };
 
